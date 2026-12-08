@@ -1,6 +1,8 @@
 using GitHubPortfolio.Service.Models;
 using Microsoft.Extensions.Options;
 using Octokit;
+using Octokit.Internal;
+using System.Reflection;
 
 namespace GitHubPortfolio.Service;
 
@@ -55,22 +57,32 @@ public class GitHubService : IGitHubService
 
     public async Task<IReadOnlyList<RepositorySearchResult>> SearchRepositories(string? repositoryName, string? language, string? userName)
     {
+        // GitHub does not allow an empty search.
+        if (string.IsNullOrWhiteSpace(repositoryName) && string.IsNullOrWhiteSpace(language) && string.IsNullOrWhiteSpace(userName))
+            throw new ArgumentException("At least one search parameter must be provided (repositoryName, language or userName).");
+
         var request = string.IsNullOrWhiteSpace(repositoryName)
             ? new SearchRepositoriesRequest()
             : new SearchRepositoriesRequest(repositoryName) { In = [InQualifier.Name] };
 
         if (!string.IsNullOrWhiteSpace(language))
         {
-            if (!Enum.TryParse<Language>(language, ignoreCase: true, out var parsedLanguage))
-                throw new ArgumentException($"Unknown language: {language}", nameof(language));
-
-            request.Language = parsedLanguage;
+            request.Language = ParseLanguage(language);
         }
 
         if (!string.IsNullOrWhiteSpace(userName))
             request.User = userName;
 
-        var result = await _publicClient.Search.SearchRepo(request);
+        SearchRepositoryResult result;
+        try
+        {
+            result = await _publicClient.Search.SearchRepo(request);
+        }
+        catch (ApiValidationException)
+        {
+            // GitHub returns 422 Validation Failed when the user does not exist: no repositories match.
+            return [];
+        }
 
         return result.Items.Select(r => new RepositorySearchResult
         {
@@ -80,6 +92,33 @@ public class GitHubService : IGitHubService
             Stars = r.StargazersCount,
             Url = r.HtmlUrl
         }).ToList();
+    }
+
+    // GitHub names that are different from the Octokit names.
+    private static readonly Dictionary<string, Language> LanguageAliases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["C#"] = Language.CSharp,
+        ["C++"] = Language.CPlusPlus,
+        ["F#"] = Language.FSharp
+    };
+
+    // Finds the Octokit language by its GitHub name (C#), its enum name (CSharp) or its Octokit parameter (cpp).
+    private static Language ParseLanguage(string language)
+    {
+        if (LanguageAliases.TryGetValue(language, out var alias))
+            return alias;
+
+        foreach (var value in Enum.GetValues<Language>())
+        {
+            var gitHubName = typeof(Language).GetField(value.ToString())!
+                .GetCustomAttribute<ParameterAttribute>()?.Value;
+
+            if (string.Equals(value.ToString(), language, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(gitHubName, language, StringComparison.OrdinalIgnoreCase))
+                return value;
+        }
+
+        throw new ArgumentException($"Unknown language: {language}", nameof(language));
     }
 
     // Date of the latest commit, or null when the repository has no commits yet.
